@@ -7,8 +7,8 @@ description: Upgrade Rspack projects from Rsdoctor 1.x to 2.0. Use when replacin
 
 Upgrade with the smallest behavior-preserving diff. Treat the official migration guides and the installed package exports as the source of truth:
 
-- https://rsdoctor.rs/guide/start/migration-v2
-- https://rsdoctor.rs/config/options/options-v2
+- https://rsdoctor.rs/guide/migration/migration-v2
+- https://rsdoctor.rs/config/options/options
 
 ## Workflow
 

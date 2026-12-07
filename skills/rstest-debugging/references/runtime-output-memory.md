@@ -44,6 +44,22 @@ Measure the previous runner before migration when memory comparison matters. Agg
 
 If the previous runner lacks the same measurement, report only Rstest's absolute observation. Do not claim improvement or regression.
 
+### Diagnose a killed run
+
+Use an existing trace first. On a build that includes [Rstest's experimental memory diagnostics](https://github.com/web-infra-dev/rstest/pull/2118), prefix the original CLI command with `DEBUG=rstest:memory`, keeping the coverage, workers, and container limit unchanged. Preserve the printed `.rstest/trace-rss-*.jsonl` file and the command exit status as CI artifacts on failed runs. On older builds, use the platform measurements above.
+
+Set `trace` to the path printed by the CLI and count events in that run.
+
+```sh
+trace='.rstest/trace-rss-<timestamp>-<pid>.jsonl'
+jq -r '.event' "$trace" | sort | uniq -c
+```
+
+- If some `compile:start` events have no matching `compile:end` for that project and no `worker:task:start` was recorded, investigate compilation. If coverage was enabled, compare with one run with coverage disabled and the other settings held fixed.
+- Once workers start, pair `worker:task:start` and `worker:task:end` by `pid`, `threadId`, and `taskId`, then inspect the active `project` and `testPath`. File tasks include worker-side coverage collection. For host-side coverage, look for an unfinished `span:start` with `cat: "coverage"` and read its `name`.
+
+Use these boundaries to report which work was in progress. Identifying the allocation that drove the peak needs separate evidence. For threaded pools, `rssScope: "shared-process"` is the RSS of the whole PID. Count it once and use `heapUsed` to compare individual isolates. A missing final `stop` means tracing ended early. For a suspected container OOM, check kernel logs or the change in the cgroup's `oom_kill` counter after exit. The last sample can predate the kill.
+
 ## Experiment discipline
 
 Keep behavior and manifest fixed. Change one field, repeat the representative file and full scope, then remove any option without a repeatable benefit. Do not keep benchmark-only reporters, traces, profiles, caches, local runner links, or debug hooks.

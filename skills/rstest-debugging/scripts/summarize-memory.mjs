@@ -7,242 +7,141 @@ if (!file || process.argv.length !== 3) {
   process.exit(1);
 }
 
-const mib = (bytes) => (bytes / 2 ** 20).toFixed(1) + ' MiB';
-const tasks = new Map();
-const coverage = new Map();
-const coverageChanges = new Map();
-const hostPeaks = new Map();
-const oomCounters = new Map();
+const host = { peaks: {} };
+const compilation = { started: 0, finished: 0 };
+const workers = { taskStarts: 0, maxActive: 0, sigkillRetries: 0 };
+const pool = {};
+const cgroup = {};
+const coverage = Object.create(null);
 const builds = new Set();
-let started = 0;
-let finished = 0;
-let attempts = 0;
-let retries = 0;
-let maxActive = 0;
-let maxQueued = 0;
-let firstCompile;
-let beforeTask;
-let peak;
-let forkPeak;
-let container;
-let beforeClose;
-let afterClose;
-let lastPool;
+const tasks = new Map();
+const steps = new Map();
 let lastEvent;
-let lineNumber = 0;
 let truncated = false;
 
-function context() {
-  return [
-    builds.size + ' compiling',
-    tasks.size + ' active tasks',
-    ...coverage.keys(),
-  ].join(', ');
-}
+const context = () => ({
+  compiling: builds.size,
+  activeTasks: tasks.size,
+  taskStarts: workers.taskStarts,
+  coverage: [...steps.keys()],
+});
 
-// Keep only the current work and high-water marks, even for long watch runs.
-for await (const line of createInterface({
-  input: createReadStream(file),
-  crlfDelay: Infinity,
-})) {
-  lineNumber++;
+const input = createReadStream(file);
+const lines = createInterface({ input, crlfDelay: Infinity });
+for await (const line of lines) {
   if (!line.trim()) continue;
-  if (truncated) throw new Error('Invalid JSON before line ' + lineNumber);
+  if (truncated) throw new Error('Invalid JSON before the last line');
   let row;
   try {
     row = JSON.parse(line);
   } catch {
-    // A killed process can leave a partial final line.
+    // SIGKILL can interrupt the final write.
     truncated = true;
     continue;
   }
-  const { event, project, pid, threadId, taskId, rss, cgroup } = row;
-  if ((!lastEvent && event !== 'start') || (lastEvent && event === 'start')) {
-    throw new Error(
-      'Expected one Rstest memory trace starting with a start event',
-    );
+  const { event, project, pid, threadId, taskId, testPath, rss, name } = row;
+  if (!event || (lastEvent ? event === 'start' : event !== 'start')) {
+    throw new Error('Expected one trace beginning with a start event');
   }
   lastEvent = event;
   const worker = pid + '/' + threadId;
   if (event === 'compile:start') {
-    firstCompile ??= rss;
+    host.firstCompileRss ??= rss;
     builds.add(project);
-    started++;
+    compilation.started++;
   } else if (event === 'compile:end') {
     builds.delete(project);
-    finished++;
+    compilation.finished++;
   } else if (event === 'worker:task:start') {
-    tasks.set(worker, row);
-    maxActive = Math.max(maxActive, tasks.size);
-    attempts++;
+    if (!workers.taskStarts) host.preTaskPeakRss = host.peaks.rss;
+    tasks.set(worker, { pid, threadId, taskId, project, testPath });
+    workers.taskStarts++;
+    workers.maxActive = Math.max(workers.maxActive, tasks.size);
   } else if (
     event === 'worker:exit' ||
     (event === 'worker:task:end' && tasks.get(worker)?.taskId === taskId)
   ) {
     tasks.delete(worker);
   } else if (event === 'worker:retry') {
-    retries++;
-    console.log(
-      'SIGKILL retry',
-      row.attempt,
-      'ceiling',
-      row.ceiling,
-      JSON.stringify(row.testPath),
-    );
-  } else if (event === 'pool:close:start') beforeClose = row;
-  else if (event === 'pool:close:end') afterClose = row;
+    const { attempt, ceiling } = row;
+    workers.sigkillRetries++;
+    workers.lastRetry = { project, testPath, attempt, ceiling };
+  }
+
+  // Threads share host RSS, but their heaps and buffers belong to separate isolates.
   if (row.role === 'worker' && row.rssScope !== 'shared-process') {
-    if (rss > (forkPeak?.rss ?? 0)) forkPeak = row;
+    if (rss > (workers.peakFork?.rss ?? 0)) workers.peakFork = { pid, rss };
     continue;
   }
-  // Thread RSS is process-wide, but heap and buffer measurements are per isolate.
-  if (row.role === 'host') {
-    for (const key of ['heapUsed', 'external', 'arrayBuffers']) {
-      if (Number.isFinite(row[key])) {
-        hostPeaks.set(key, Math.max(hostPeaks.get(key) ?? 0, row[key]));
-      }
+  if (row.cat === 'coverage' && event === 'span:start') steps.set(name, rss);
+  if (rss > (host.peaks.rss ?? 0)) {
+    host.peaks.rss = rss;
+    host.peakRssContext = context();
+  }
+  if (row.role !== 'host') continue;
+  for (const key of ['heapUsed', 'external', 'arrayBuffers']) {
+    if (Number.isFinite(row[key]))
+      host.peaks[key] = Math.max(host.peaks[key] ?? 0, row[key]);
+  }
+
+  const { queued, prewarmed, assigned, idle, stopping, ceiling } = row;
+  if (queued !== undefined) {
+    pool.maxQueued = Math.max(pool.maxQueued ?? 0, queued);
+    pool.last = { queued, prewarmed, assigned, idle, stopping, ceiling };
+  }
+  if (event === 'pool:close:start' || event === 'pool:close:end') {
+    const key = event === 'pool:close:start' ? 'closeStart' : 'closeEnd';
+    pool[key] = { rss, cgroupCurrent: row.cgroup?.current };
+  }
+
+  // memory.peak can predate this run. Compare only sampled memory.current.
+  if (row.cgroup) {
+    const { current, max } = row.cgroup;
+    if (current > (cgroup.highestSample?.current ?? -1)) {
+      cgroup.highestSample = { current, max, ...context() };
     }
     for (const key of ['oom', 'oom_kill']) {
-      const value = cgroup?.[key];
+      const value = row.cgroup[key];
       if (!Number.isFinite(value)) continue;
-      const counter = oomCounters.get(key);
-      if (!counter) {
-        oomCounters.set(key, { first: value });
-      } else {
+      const counter = cgroup[key];
+      if (!counter) cgroup[key] = { first: value };
+      else {
         if (value < (counter.last ?? counter.first)) counter.reset = true;
         counter.last = value;
+        counter.delta = counter.reset ? undefined : value - counter.first;
       }
     }
   }
-  if (row.cat === 'coverage' && event === 'span:start') {
-    coverage.set(row.name, rss);
-  }
-  if (row.queued !== undefined) {
-    lastPool = row;
-    maxQueued = Math.max(maxQueued, row.queued);
-  }
-  if (rss > (peak?.rss ?? 0)) peak = { rss, context: context() };
-  if (!attempts) beforeTask = peak;
-  // memory.peak can predate the run. Compare observed memory.current samples.
-  if (cgroup?.current > (container?.current ?? -1)) {
-    container = { ...cgroup, context: context(), attempts };
-  }
-  // Include the closing sample in the step's peak context. Pair each batch
-  // separately so repeated steps and watch cycles cannot skew the delta.
+
+  // Keep one matched pair per step, even across batches and watch cycles.
   if (row.cat === 'coverage' && event === 'span:end') {
-    const start = coverage.get(row.name);
-    coverage.delete(row.name);
+    const start = steps.get(name);
+    steps.delete(name);
     if (!Number.isFinite(start) || !Number.isFinite(rss)) continue;
-    const change = coverageChanges.get(row.name);
+    const step = (coverage[name] ??= { calls: 0 });
+    step.calls++;
     const delta = rss - start;
-    const largest =
-      !change || delta > change.delta ? { start, end: rss, delta } : change;
-    coverageChanges.set(row.name, {
-      ...largest,
-      count: (change?.count ?? 0) + 1,
-    });
+    if (step.calls === 1 || delta > step.delta)
+      Object.assign(step, { start, end: rss, delta });
   }
 }
 
-if (!peak) throw new Error('No host RSS samples in ' + file);
-if (truncated) console.warn('Ignored an incomplete final line');
-const print = (label, ...values) => console.log(label.padEnd(32), ...values);
-print('Last event', lastEvent, lastEvent === 'stop' ? '' : '(no stop)');
-print('Compilation', finished + '/' + started, 'finished');
-print('Worker task starts', attempts, '· SIGKILL retries recorded', retries);
-print('Max active tasks', maxActive);
-if (firstCompile != null)
-  print('Host RSS at first compile start', mib(firstCompile));
-if (attempts && beforeTask)
-  print('Peak host RSS before first task', mib(beforeTask.rss));
-print('Peak observed host RSS', mib(peak.rss), '·', peak.context);
-for (const [key, value] of hostPeaks) print('Peak host ' + key, mib(value));
-if (forkPeak)
-  print(
-    'Largest individual fork RSS',
-    mib(forkPeak.rss),
-    '· PID',
-    forkPeak.pid,
-  );
-if (container) {
-  const limit = Number.isFinite(container.max)
-    ? mib(container.max)
-    : (container.max ?? 'unknown');
-  print(
-    'Highest sampled cgroup usage',
-    mib(container.current),
-    '· limit',
-    limit,
-  );
-  print(
-    'At that sample',
-    container.context,
-    '· task starts so far',
-    container.attempts,
-  );
-}
-for (const [key, { first, last, reset }] of oomCounters) {
-  const label = 'Sampled cgroup ' + key;
-  if (last === undefined) print(label, first, '(only sample)');
-  else
-    print(
-      label,
-      first,
-      '→',
-      last,
-      reset ? '(counter reset)' : `(+${last - first})`,
-    );
-}
-if (lastEvent !== 'stop' && oomCounters.size) {
-  console.log(
-    'The trace may end before a kill. Check memory.events after exit.',
-  );
-}
-if (beforeClose) {
-  print(
-    'Host RSS at pool close',
-    mib(beforeClose.rss),
-    '→',
-    afterClose ? mib(afterClose.rss) : 'unfinished',
-  );
-  if (
-    beforeClose.cgroup?.current != null &&
-    afterClose?.cgroup?.current != null
-  ) {
-    print(
-      'Cgroup usage at pool close',
-      mib(beforeClose.cgroup.current),
-      '→',
-      mib(afterClose.cgroup.current),
-    );
-  }
-}
-for (const [name, { start, end, delta, count }] of coverageChanges) {
-  print(
-    'Coverage step · host RSS',
-    name,
-    mib(start),
-    '→',
-    mib(end),
-    `(${delta > 0 ? '+' : ''}${mib(delta)})` +
-      (count > 1 ? ` · max delta across ${count} calls` : ''),
-  );
-}
-if (lastPool) {
-  const { queued, prewarmed, assigned, idle, stopping, ceiling } = lastPool;
-  print('Max observed queue length', maxQueued);
-  print(
-    'Last pool snapshot',
-    JSON.stringify({ queued, prewarmed, assigned, idle, stopping, ceiling }),
-  );
-}
-if (builds.size) print('Unfinished compilations', JSON.stringify([...builds]));
-for (const [worker, task] of tasks) {
-  print(
-    'Unfinished task',
-    worker,
-    JSON.stringify([task.project, task.testPath]),
-  );
-}
-if (coverage.size)
-  print('Unfinished coverage', JSON.stringify([...coverage.keys()]));
+if (!host.peaks.rss) throw new Error('No host RSS samples in ' + file);
+const summary = {
+  memoryUnit: 'bytes',
+  lastEvent,
+  stopped: lastEvent === 'stop',
+  truncated,
+  host,
+  compilation,
+  workers,
+  pool,
+  cgroup,
+  coverage,
+  unfinished: {
+    compilations: [...builds],
+    tasks: [...tasks.values()],
+    coverage: [...steps.keys()],
+  },
+};
+console.log(JSON.stringify(summary));

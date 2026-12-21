@@ -7,6 +7,8 @@ description: Diagnose Rstest startup, build, runtime, logging, memory, or perfor
 
 Diagnose the measured lifecycle stage before changing configuration. Keep behavior and the test manifest fixed, change one variable at a time, and remove experiments that do not produce a repeatable benefit.
 
+If a run is killed under memory pressure or you already have a `trace-rss-*.jsonl` file, start with [Diagnose a killed run](references/runtime-output-memory.md#diagnose-a-killed-run).
+
 ## Workflow
 
 1. Establish comparable single-file and full-scope baselines with `references/performance-measurement.md`.

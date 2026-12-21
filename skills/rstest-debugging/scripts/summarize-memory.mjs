@@ -9,7 +9,10 @@ if (!file || process.argv.length !== 3) {
 
 const mib = (bytes) => (bytes / 2 ** 20).toFixed(1) + ' MiB';
 const tasks = new Map();
-const coverage = new Set();
+const coverage = new Map();
+const coverageChanges = new Map();
+const hostPeaks = new Map();
+const oomCounters = new Map();
 const builds = new Set();
 let started = 0;
 let finished = 0;
@@ -33,7 +36,7 @@ function context() {
   return [
     builds.size + ' compiling',
     tasks.size + ' active tasks',
-    ...coverage,
+    ...coverage.keys(),
   ].join(', ');
 }
 
@@ -88,13 +91,31 @@ for await (const line of createInterface({
     );
   } else if (event === 'pool:close:start') beforeClose = row;
   else if (event === 'pool:close:end') afterClose = row;
-  if (row.cat === 'coverage') {
-    if (event === 'span:start') coverage.add(row.name);
-    if (event === 'span:end') coverage.delete(row.name);
-  }
   if (row.role === 'worker' && row.rssScope !== 'shared-process') {
     if (rss > (forkPeak?.rss ?? 0)) forkPeak = row;
     continue;
+  }
+  // Thread RSS is process-wide, but heap and buffer measurements are per isolate.
+  if (row.role === 'host') {
+    for (const key of ['heapUsed', 'external', 'arrayBuffers']) {
+      if (Number.isFinite(row[key])) {
+        hostPeaks.set(key, Math.max(hostPeaks.get(key) ?? 0, row[key]));
+      }
+    }
+    for (const key of ['oom', 'oom_kill']) {
+      const value = cgroup?.[key];
+      if (!Number.isFinite(value)) continue;
+      const counter = oomCounters.get(key);
+      if (!counter) {
+        oomCounters.set(key, { first: value });
+      } else {
+        if (value < (counter.last ?? counter.first)) counter.reset = true;
+        counter.last = value;
+      }
+    }
+  }
+  if (row.cat === 'coverage' && event === 'span:start') {
+    coverage.set(row.name, rss);
   }
   if (row.queued !== undefined) {
     lastPool = row;
@@ -105,6 +126,21 @@ for await (const line of createInterface({
   // memory.peak can predate the run. Compare observed memory.current samples.
   if (cgroup?.current > (container?.current ?? -1)) {
     container = { ...cgroup, context: context(), attempts };
+  }
+  // Include the closing sample in the step's peak context. Pair each batch
+  // separately so repeated steps and watch cycles cannot skew the delta.
+  if (row.cat === 'coverage' && event === 'span:end') {
+    const start = coverage.get(row.name);
+    coverage.delete(row.name);
+    if (!Number.isFinite(start) || !Number.isFinite(rss)) continue;
+    const change = coverageChanges.get(row.name);
+    const delta = rss - start;
+    const largest =
+      !change || delta > change.delta ? { start, end: rss, delta } : change;
+    coverageChanges.set(row.name, {
+      ...largest,
+      count: (change?.count ?? 0) + 1,
+    });
   }
 }
 
@@ -120,6 +156,7 @@ if (firstCompile != null)
 if (attempts && beforeTask)
   print('Peak host RSS before first task', mib(beforeTask.rss));
 print('Peak observed host RSS', mib(peak.rss), '·', peak.context);
+for (const [key, value] of hostPeaks) print('Peak host ' + key, mib(value));
 if (forkPeak)
   print(
     'Largest individual fork RSS',
@@ -144,6 +181,23 @@ if (container) {
     container.attempts,
   );
 }
+for (const [key, { first, last, reset }] of oomCounters) {
+  const label = 'Sampled cgroup ' + key;
+  if (last === undefined) print(label, first, '(only sample)');
+  else
+    print(
+      label,
+      first,
+      '→',
+      last,
+      reset ? '(counter reset)' : `(+${last - first})`,
+    );
+}
+if (lastEvent !== 'stop' && oomCounters.size) {
+  console.log(
+    'The trace may end before a kill. Check memory.events after exit.',
+  );
+}
 if (beforeClose) {
   print(
     'Host RSS at pool close',
@@ -163,6 +217,17 @@ if (beforeClose) {
     );
   }
 }
+for (const [name, { start, end, delta, count }] of coverageChanges) {
+  print(
+    'Coverage step · host RSS',
+    name,
+    mib(start),
+    '→',
+    mib(end),
+    `(${delta > 0 ? '+' : ''}${mib(delta)})` +
+      (count > 1 ? ` · max delta across ${count} calls` : ''),
+  );
+}
 if (lastPool) {
   const { queued, prewarmed, assigned, idle, stopping, ceiling } = lastPool;
   print('Max observed queue length', maxQueued);
@@ -179,4 +244,5 @@ for (const [worker, task] of tasks) {
     JSON.stringify([task.project, task.testPath]),
   );
 }
-if (coverage.size) print('Unfinished coverage', JSON.stringify([...coverage]));
+if (coverage.size)
+  print('Unfinished coverage', JSON.stringify([...coverage.keys()]));

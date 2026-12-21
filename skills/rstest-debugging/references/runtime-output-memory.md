@@ -46,19 +46,27 @@ If the previous runner lacks the same measurement, report only Rstest's absolute
 
 ### Diagnose a killed run
 
-Use an existing trace first. On a build that includes [Rstest's experimental memory diagnostics](https://github.com/web-infra-dev/rstest/pull/2118), prefix the original CLI command with `DEBUG=rstest:memory`, keeping the coverage, workers, and container limit unchanged. Preserve the printed `.rstest/trace-rss-*.jsonl` file and the command exit status as CI artifacts on failed runs. On older builds, use the platform measurements above.
+Use an existing trace first. To collect an experimental memory trace on **Rstest v1.0.0+**, prefix the original CLI command with `DEBUG=rstest:memory`. Keep coverage, workers and the container limit unchanged. Save the printed `.rstest/trace-rss-*.jsonl` file and the exit status even when CI fails. On older versions, use the platform measurements above.
 
-From the skill root, run the [offline summary](../scripts/summarize-memory.mjs) with the absolute path to one trace. It streams the file and tolerates an incomplete final line.
+From the skill root, run the [offline summary](../scripts/summarize-memory.mjs) on one trace. It tolerates an incomplete final line.
 
 ```sh
 node scripts/summarize-memory.mjs /path/to/trace-rss.jsonl
 ```
 
-- Compare the observed host RSS peak before the first task record with the whole run. In [#2103](https://github.com/web-infra-dev/rstest/issues/2103#issuecomment-6983173374), the run without coverage reached 7,731 MiB before the first task and peaked at 7,959 MiB. Investigate compilation first. If instrumentation was enabled, compare one run with coverage off.
-- Builds and tasks can overlap. A prewarmed worker, a queued file, or an assigned slot can precede execution. Use `worker:task:start` and the unfinished tasks to identify files in flight. A SIGKILL retry can repeat a file with a lower concurrency ceiling. For threads, RSS covers the whole process. Compare isolate `heapUsed` and never sum shared RSS.
-- If memory rises after pool shutdown, check unfinished coverage steps such as `coverage:generate-reports`. Pool-close RSS measures the host. Use cgroup samples for container usage, including forked workers.
+| Observation                                      | Next check                                                                                                                                                            |
+| ------------------------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Host RSS is near its peak before the first task  | Inspect concurrent builds, the dependency graph and emitted assets. If coverage was enabled, compare one run with it off to check its contribution.                   |
+| Host `external` and `arrayBuffers` grow together | Compare the same run with `--dev.writeToDisk`. Check peak memory, elapsed time and temporary disk usage.                                                              |
+| Container usage rises with active workers        | Lower `maxWorkers` for one comparison. Check SIGKILL retries, which can already reduce the concurrency ceiling.                                                       |
+| A reused worker's `heapUsed` keeps rising        | Compare task boundaries for the same PID and thread ID in the JSONL. Check retained caches, globals and fixture cleanup across files.                                 |
+| Host RSS rises after pool shutdown               | Compare coverage steps for merging, untested files and report generation. Repeated steps show the largest signed RSS change for one invocation. Nested steps overlap. |
 
-Report the work in progress separately from suspected allocation sources. A missing `stop` means tracing ended early. Confirm OOM with kernel logs or an increase in the cgroup’s `oom_kill` counter after exit. The final sample can predate the kill.
+In [#2103](https://github.com/web-infra-dev/rstest/issues/2103#issuecomment-6983173374), host RSS reached 7,731 MiB before the first test task and peaked at 7,959 MiB. Start with compilation in that case. Builds and tests can overlap. Use `worker:task:start` to identify work in flight because queued tasks and prewarmed workers can precede execution.
+
+Host heap and buffer peaks exclude worker isolates and can occur at different times. `external` already includes `arrayBuffers`. Threads share process RSS, so never sum thread RSS. Use cgroup samples to include forked workers. Sampling can miss short peaks. RSS alone cannot identify allocation sites or prove a leak.
+
+A missing `stop` means tracing ended early. Compare changes in the cgroup's `oom` and `oom_kill` counters. An increase in `oom_kill` indicates a kill within that cgroup. Check the kernel log to identify the victim. Check `memory.events` again after exit. Both #2103 traces still showed `oom_kill=0` in their final samples.
 
 ## Experiment discipline
 

@@ -48,17 +48,17 @@ If the previous runner lacks the same measurement, report only Rstest's absolute
 
 Use an existing trace first. On a build that includes [Rstest's experimental memory diagnostics](https://github.com/web-infra-dev/rstest/pull/2118), prefix the original CLI command with `DEBUG=rstest:memory`, keeping the coverage, workers, and container limit unchanged. Preserve the printed `.rstest/trace-rss-*.jsonl` file and the command exit status as CI artifacts on failed runs. On older builds, use the platform measurements above.
 
-Set `trace` to the path printed by the CLI and count events in that run.
+From the skill root, run the [offline summary](../scripts/summarize-memory.mjs) with the absolute path to one trace. It streams the file and tolerates an incomplete final line.
 
 ```sh
-trace='.rstest/trace-rss-<timestamp>-<pid>.jsonl'
-jq -r '.event' "$trace" | sort | uniq -c
+node scripts/summarize-memory.mjs /path/to/trace-rss.jsonl
 ```
 
-- If some `compile:start` events have no matching `compile:end` for that project and no `worker:task:start` was recorded, investigate compilation. If coverage was enabled, compare with one run with coverage disabled and the other settings held fixed.
-- Once workers start, pair `worker:task:start` and `worker:task:end` by `pid`, `threadId`, and `taskId`, then inspect the active `project` and `testPath`. File tasks include worker-side coverage collection. For host-side coverage, look for an unfinished `span:start` with `cat: "coverage"` and read its `name`.
+- Compare the observed host RSS peak before the first task record with the whole run. In [#2103](https://github.com/web-infra-dev/rstest/issues/2103#issuecomment-6983173374), the run without coverage reached 7,731 MiB before the first task and peaked at 7,959 MiB. Investigate compilation first. If instrumentation was enabled, compare one run with coverage off.
+- Builds and tasks can overlap. A prewarmed worker, a queued file, or an assigned slot can precede execution. Use `worker:task:start` and the unfinished tasks to identify files in flight. A SIGKILL retry can repeat a file with a lower concurrency ceiling. For threads, RSS covers the whole process. Compare isolate `heapUsed` and never sum shared RSS.
+- If memory rises after pool shutdown, check unfinished coverage steps such as `coverage:generate-reports`. Pool-close RSS measures the host. Use cgroup samples for container usage, including forked workers.
 
-Use these boundaries to report which work was in progress. Identifying the allocation that drove the peak needs separate evidence. For threaded pools, `rssScope: "shared-process"` is the RSS of the whole PID. Count it once and use `heapUsed` to compare individual isolates. A missing final `stop` means tracing ended early. For a suspected container OOM, check kernel logs or the change in the cgroup's `oom_kill` counter after exit. The last sample can predate the kill.
+Report the work in progress separately from suspected allocation sources. A missing `stop` means tracing ended early. Confirm OOM with kernel logs or an increase in the cgroup’s `oom_kill` counter after exit. The final sample can predate the kill.
 
 ## Experiment discipline
 

@@ -17,7 +17,9 @@ metadata:
    Do not revert unrelated user changes.
    Before creating the PR, ensure the intended changes are committed and never commit directly on the default branch.
 
-3. Read the repository's PR template when available and follow its current headings and guidance.
+3. Check the target repository's `AGENTS.md`, contributing guide, and PR template for authorship rules. Follow the template's headings and guidance.
+   - If the rules distinguish fork PRs from same-repository PRs, compare the source and target repositories before drafting.
+   - If the contributor must write the description, explain the requirement and skip steps 5 and 6. Offer technical details, review, or translation as the repository allows.
 
 4. Draft the PR title in the repository's standard format. If the repository uses Conventional Commits, common patterns include:
    - `feat(core): add ...`
@@ -39,7 +41,8 @@ metadata:
 
 7. Push the branch only after re-checking the branch name. Never push the default branch directly.
 
-8. Create the PR.
+8. If the contributor must open the PR or still needs to supply a required human-written description, share the GitHub compare link and stop.
+   Otherwise, create the PR using the contributor's own description when required.
    When running in Codex, use the Codex GitHub connector/plugin for GitHub operations.
    Use `gh pr create` only as a fallback when the connector is unavailable.
 

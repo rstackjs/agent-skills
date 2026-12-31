@@ -188,6 +188,14 @@ npx skills add rstackjs/agent-skills --skill rspress-docs-generator
 
 Create a Rspress v2 docs site or maintain existing Rspress v2 documentation for project changes.
 
+### rspress-diff-review
+
+```bash
+npx skills add rstackjs/agent-skills --skill rspress-diff-review
+```
+
+Compare rendered documentation changes side by side and collect feedback on each proposed edit.
+
 ### rspress-best-practices
 
 ```bash

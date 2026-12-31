@@ -1,5 +1,5 @@
 ---
-name: rspress-docs-review
+name: rspress-diff-review
 description: Use when a user wants to compare rendered documentation before and after edits, review Rspress or MDX changes visually, or give feedback on individual proposals.
 ---
 

@@ -13,6 +13,10 @@ description: Use when a user wants to compare rendered documentation before and 
 
 4. **Apply the review.** Apply only accepted edits. Use notes to revise open proposals and carry settled decisions into the next round. Verify the final rendered pages and keep review tooling out of the docs patch.
 
+## Nice to have
+
+- **Synchronized scrolling.** Start with both panes linked and let reviewers switch it off. Sync relative to the highlighted change so corresponding passages stay aligned even when content moves. Offer a quick way to realign both panes.
+
 ## Example review item
 
 ```js

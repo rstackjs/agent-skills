@@ -3,7 +3,7 @@ name: rspress-diff-review
 description: Use when a user wants to compare rendered documentation before and after edits, review Rspress or MDX changes visually, or give feedback on individual proposals.
 ---
 
-# Review documentation changes
+# Rspress diff review
 
 Show each edit where readers will encounter it. Group edits by decision. A single fix may span several translations, while two edits on one page may need separate decisions.
 
